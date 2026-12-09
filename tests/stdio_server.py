@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 
 from fastmcp.tools import ToolResult
-from halfdesk_testkit import READ_ONLY, FakeHalfdesk, build_server, text_result
+from halfdesk_testkit import READ_ONLY, FakeHalfdesk, build_server, json_result
 
 server = build_server(FakeHalfdesk())
 
@@ -14,7 +14,7 @@ server = build_server(FakeHalfdesk())
 def environment() -> ToolResult:
     """Report which variables the server process received."""
     seen = {key: os.environ.get(key) for key in ("HALFDESK_PROFILE", "SECRET_FOR_SOMETHING_ELSE")}
-    return text_result(f"pid {os.getpid()}", {"env": seen, "pid": os.getpid()})
+    return json_result({"env": seen, "pid": os.getpid()})
 
 
 if __name__ == "__main__":

@@ -32,6 +32,8 @@ or FastMCP belongs with their maintainers. Tell us too if this package makes it 
   are not passed on.
 - Approvals for spending, deleting and safety changes stay in the Halfdesk app. Resuming a paused run only makes this
   package ask Halfdesk for the approval's status; it can't approve anything.
+- Halfdesk's yes/no questions (before an everyday approval, keeping a suite change or undoing a run) are answered only by
+  the `ask_person` function you pass. Without one, or if it fails, the answer is no and nothing changes.
 - It sends no telemetry.
 
 ## Supported versions

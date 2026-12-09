@@ -1,54 +1,72 @@
 """Recognize Halfdesk approval waits in tool results and describe their outcome.
 
-Spending, deleting and changes to a suite's safety settings never run straight
-from an agent. Halfdesk's MCP server answers such a call with a result that
-says it is waiting for approval in Halfdesk, and the person approves or
-declines it in the app. This module reads those results.
+Spending money, deleting, and changes to a suite's gates, keys, domains or MCP
+servers never run straight from an agent. Halfdesk's MCP server
+(``halfdesk-mcp``) answers such a call with a result like this, as JSON in the
+tool result's text::
+
+    {"status": "waiting_for_approval", "approvalId": "gate:<runId>:<stepId>",
+     "where": "halfdesk", "what": "Buy the voice-over · Run 2",
+     "message": "Waiting for approval in Halfdesk: ..."}
+
+The person approves or rejects it in the Halfdesk app. The read-only
+``approvals_check`` tool (``{"approvalId": ..., "waitSeconds": 0..100}``)
+reports ``waiting_for_approval``, ``approved`` (with ``result`` when Halfdesk
+ran it), ``rejected`` (with an optional ``note``), ``failed`` (with ``error``)
+or ``gone`` (with ``message``). Keeping a suite change with ``suites_review``
+can also return ``{"status": "kept", ..., "safetyWaiting": <a wait>}``.
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
 from langchain_core.messages import ToolMessage
 
-WAITING_TEXT: Final = "waiting for approval in halfdesk"
-"""Lower-cased phrase that marks an approval wait in a tool result's text."""
+WAITING_STATUS: Final = "waiting_for_approval"
+"""``status`` of a result that waits for a click in Halfdesk."""
 
-WAITING_STATUSES: Final = frozenset({"waiting_for_approval", "awaiting_approval", "pending_approval"})
-"""``structuredContent.status`` values that mark an approval wait."""
+WAITING_TEXT: Final = "waiting for approval in halfdesk"
+"""Lower-cased phrase that marks a wait when a result isn't JSON."""
+
+NESTED_WAIT_KEY: Final = "safetyWaiting"
+"""Key under which a kept suite change carries the wait for its safety part."""
 
 METADATA_KEY: Final = "halfdesk_approval"
 """Key in ``ToolMessage.response_metadata`` set once a wait has been handled."""
 
-APPROVAL_TOOL_NAME: Final = "get_approval"
+APPROVAL_TOOL_NAME: Final = "approvals_check"
 """Read-only Halfdesk tool that reports an approval's current status."""
 
-ApprovalStatus = Literal["approved", "declined", "expired", "pending", "unknown"]
+MAX_WAIT_SECONDS: Final = 100
+"""The most ``approvals_check`` accepts for ``waitSeconds``."""
 
-_STATUS_ALIASES: Final[dict[str, ApprovalStatus]] = {
+KINDS: Final[dict[str, str]] = {
+    "gate": "a step that spends money or deletes",
+    "ask": "deleting a record",
+    "review": "a suite change that deletes files",
+    "safety": "a change to a suite's gates, keys, domains or MCP servers",
+    "import": "an import with scripts, MCP servers or keys",
+}
+"""What each ``approvalId`` prefix stands for."""
+
+ApprovalStatus = Literal["approved", "rejected", "failed", "gone", "pending", "unknown"]
+
+_STATUSES: Final[dict[str, ApprovalStatus]] = {
     "approved": "approved",
-    "done": "approved",
-    "completed": "approved",
-    "declined": "declined",
-    "rejected": "declined",
-    "denied": "declined",
-    "expired": "expired",
-    "cancelled": "expired",
-    "canceled": "expired",
-    "pending": "pending",
-    "waiting": "pending",
-    "waiting_for_approval": "pending",
-    "awaiting_approval": "pending",
-    "pending_approval": "pending",
+    "rejected": "rejected",
+    "failed": "failed",
+    "gone": "gone",
+    WAITING_STATUS: "pending",
 }
 
 
 def normalize_status(value: Any) -> ApprovalStatus:
-    """Map a status string from Halfdesk to one of :data:`ApprovalStatus`."""
+    """Map a ``status`` from ``approvals_check`` to one of :data:`ApprovalStatus`."""
     if isinstance(value, str):
-        return _STATUS_ALIASES.get(value.strip().lower(), "unknown")
+        return _STATUSES.get(value.strip().lower(), "unknown")
     return "unknown"
 
 
@@ -68,55 +86,73 @@ def text_of(content: Any) -> str:
     return "\n".join(parts)
 
 
-def structured_content(message: ToolMessage) -> dict[str, Any] | None:
-    """The MCP ``structuredContent`` that ``langchain.mcp`` keeps in the artifact."""
+def result_payload(message: ToolMessage) -> dict[str, Any] | None:
+    """The JSON object a Halfdesk tool returned, or ``None``.
+
+    ``halfdesk-mcp`` puts it in the result's text. MCP ``structuredContent``,
+    which ``langchain.mcp`` keeps in the artifact, is read first in case a later
+    server sends it there too.
+    """
     artifact = message.artifact
-    if isinstance(artifact, dict):
-        value = artifact.get("structured_content")
-        if isinstance(value, dict):
-            return value
-    return None
+    if isinstance(artifact, dict) and isinstance(artifact.get("structured_content"), dict):
+        return artifact["structured_content"]
+    text = text_of(message.content).strip()
+    if not text.startswith("{"):
+        return None
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
 
 
 def _str_or_none(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def kind_of(approval_id: str | None) -> str | None:
+    """The kind of approval, from its id's prefix (``gate``, ``ask``, ``review``, ``safety``, ``import``)."""
+    if not approval_id or ":" not in approval_id:
+        return None
+    prefix = approval_id.split(":", 1)[0]
+    return prefix if prefix in KINDS else None
+
+
 @dataclass(frozen=True)
 class PendingApproval:
-    """A Halfdesk tool call that is waiting for the person's approval.
+    """A Halfdesk tool call that is waiting for a click in the Halfdesk app.
 
     Attributes:
         tool_name: The Halfdesk tool the agent called.
         tool_call_id: The id of that tool call.
         message_id: The id of the ``ToolMessage`` in the agent's state.
-        approval_id: Halfdesk's id for the approval, when the server sent one.
-        title: One line saying what waits, for example "Pay invoice 12".
-        kind: What kind of approval it is, such as ``spending``, ``delete`` or
-            ``safety``, when the server said.
-        suite_id: The suite the action belongs to, when the server said.
-        text: The tool result's text, as the server wrote it.
+        approval_id: Halfdesk's ``approvalId``, for ``approvals_check``.
+        kind: The id's prefix: ``gate``, ``ask``, ``review``, ``safety`` or
+            ``import``. ``None`` when the id has another form.
+        what: One line saying what waits, for example "Buy the voice-over · Run 2".
+        message: Halfdesk's message, starting "Waiting for approval in Halfdesk".
+        nested: True when the wait came inside another result (the
+            ``safetyWaiting`` of a kept suite change), which itself succeeded.
     """
 
     tool_name: str
     tool_call_id: str
     message_id: str | None
     approval_id: str | None
-    title: str | None
     kind: str | None
-    suite_id: str | None
-    text: str
+    what: str | None
+    message: str
+    nested: bool = False
 
     def to_payload(self) -> dict[str, Any]:
         """A JSON-ready description, used in interrupt payloads."""
         return {
             "approval_id": self.approval_id,
+            "kind": self.kind,
+            "what": self.what,
+            "message": self.message,
             "tool_name": self.tool_name,
             "tool_call_id": self.tool_call_id,
-            "title": self.title,
-            "kind": self.kind,
-            "suite_id": self.suite_id,
-            "message": self.text,
         }
 
 
@@ -125,123 +161,154 @@ class ApprovalOutcome:
     """What happened to a :class:`PendingApproval`.
 
     Attributes:
-        status: ``approved``, ``declined``, ``expired``, ``pending`` (still
-            waiting) or ``unknown`` (it could not be checked).
-        text: What Halfdesk said, such as the finished action's result.
-        structured: The structured result Halfdesk returned, if any.
+        status: ``approved``, ``rejected``, ``failed``, ``gone``, ``pending``
+            (still waiting) or ``unknown`` (it could not be checked).
+        detail: Halfdesk's ``note``, ``error`` or ``message``, if any.
+        result: What Halfdesk returned when it ran the approved action, if any.
         note: Why the status could not be checked, or why waiting stopped.
     """
 
     status: ApprovalStatus
-    text: str = ""
-    structured: dict[str, Any] | None = field(default=None)
+    detail: str | None = None
+    result: Any = field(default=None)
     note: str | None = None
 
 
 def pending_approval_from(message: Any) -> PendingApproval | None:
     """Return the approval a tool result is waiting for, or ``None``.
 
-    A result counts as an approval wait when it succeeded and either its
-    structured content has a waiting ``status`` or its text says it is
-    "waiting for approval in Halfdesk". Results this package already rewrote
-    are skipped.
+    A result waits when its JSON has ``"status": "waiting_for_approval"``, or
+    carries such an object under ``safetyWaiting``. A result that isn't JSON
+    but says "Waiting for approval in Halfdesk" counts too, without an id.
+    Error results, and results this package already rewrote, are skipped.
     """
     if not isinstance(message, ToolMessage) or message.status == "error":
         return None
     if METADATA_KEY in (message.response_metadata or {}):
         return None
-    text = text_of(message.content)
-    structured = structured_content(message) or {}
-    waiting = normalize_status(structured.get("status")) == "pending" and (
-        structured.get("status") in WAITING_STATUSES or "approval_id" in structured
-    )
-    if not waiting and WAITING_TEXT not in text.lower():
+    payload = result_payload(message)
+    wait: dict[str, Any] | None = None
+    nested = False
+    if payload is not None:
+        if payload.get("status") == WAITING_STATUS:
+            wait = payload
+        elif (
+            isinstance(payload.get(NESTED_WAIT_KEY), dict)
+            and payload[NESTED_WAIT_KEY].get("status") == WAITING_STATUS
+        ):
+            wait, nested = payload[NESTED_WAIT_KEY], True
+        else:
+            return None
+    elif WAITING_TEXT in text_of(message.content).lower():
+        wait = {}
+    else:
         return None
+    approval_id = _str_or_none(wait.get("approvalId")) or _str_or_none(wait.get("approval_id"))
     return PendingApproval(
         tool_name=message.name or "",
         tool_call_id=message.tool_call_id,
         message_id=message.id,
-        approval_id=_str_or_none(structured.get("approval_id")),
-        title=_str_or_none(structured.get("title")),
-        kind=_str_or_none(structured.get("kind")),
-        suite_id=_str_or_none(structured.get("suite_id")),
-        text=text,
+        approval_id=approval_id,
+        kind=kind_of(approval_id),
+        what=_str_or_none(wait.get("what")),
+        message=_str_or_none(wait.get("message")) or text_of(message.content),
+        nested=nested,
     )
 
 
-def outcome_from_status_result(result: ToolMessage) -> ApprovalOutcome:
-    """Read the result of the ``get_approval`` tool."""
+def outcome_from_check(result: ToolMessage) -> ApprovalOutcome:
+    """Read the result of the ``approvals_check`` tool."""
     if result.status == "error":
-        return ApprovalOutcome("unknown", note=f"Checking the approval failed: {text_of(result.content)}")
-    structured = structured_content(result) or {}
-    text = text_of(result.content)
-    status = normalize_status(structured.get("status"))
-    if status == "unknown" and WAITING_TEXT in text.lower():
-        status = "pending"
-    note = None
-    if status == "unknown":
-        # Words like "approved" can appear in "not approved yet", so the text
-        # alone never settles an approval.
-        note = f"Halfdesk's answer didn't include a status: {text}" if text else None
-    body = structured.get("result")
-    return ApprovalOutcome(
-        status=status,
-        text=text,
-        structured=body if isinstance(body, dict) else (structured or None),
-        note=note,
+        return ApprovalOutcome("unknown", note=f"Checking it failed: {text_of(result.content)}")
+    payload = result_payload(result)
+    if payload is None:
+        text = text_of(result.content)
+        if WAITING_TEXT in text.lower():
+            return ApprovalOutcome("pending")
+        # Words like "approved" can appear in "not approved yet", so text alone never settles it.
+        return ApprovalOutcome("unknown", note=f"Halfdesk's answer had no status: {text}" if text else None)
+    status = normalize_status(payload.get("status"))
+    detail = next(
+        (
+            payload[key]
+            for key in ("note", "error", "message")
+            if isinstance(payload.get(key), str) and payload[key]
+        ),
+        None,
     )
+    if status == "pending":
+        detail = None
+    return ApprovalOutcome(status, detail=detail, result=payload.get("result"))
 
 
 def _describe(pending: PendingApproval) -> str:
-    what = f"'{pending.title}'" if pending.title else f"the {pending.tool_name or 'Halfdesk'} call"
+    what = f"“{pending.what}”" if pending.what else f"the {pending.tool_name or 'Halfdesk'} call"
     if pending.approval_id:
         what += f" (approval {pending.approval_id})"
     return what
 
 
+def _compact(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(value)
+
+
 def outcome_text(pending: PendingApproval, outcome: ApprovalOutcome) -> str:
-    """The text the model reads in place of the original waiting result."""
+    """What the model reads about the wait once it is settled (or still open)."""
     what = _describe(pending)
+    detail = f" {outcome.detail}" if outcome.detail else ""
     if outcome.status == "approved":
-        lines = [f"Approved in Halfdesk: {what}. Halfdesk ran it."]
-        if outcome.text:
-            lines.append(f"Result: {outcome.text}")
+        lines = [f"Approved in Halfdesk: {what}. Don't call the tool again for it."]
+        if outcome.result is not None:
+            lines.append(f"Result: {_compact(outcome.result)}")
         return "\n".join(lines)
-    if outcome.status == "declined":
+    if outcome.status == "rejected":
         return (
-            f"Declined in Halfdesk: {what}. It did not run. Don't try it again "
-            "unless the person asks for it again."
+            f"Rejected in Halfdesk: {what}. It didn't happen.{detail} Don't try it again unless the "
+            "person asks for it again."
         )
-    if outcome.status == "expired":
+    if outcome.status == "failed":
+        return f"Approved in Halfdesk, but it failed: {what}.{detail}"
+    if outcome.status == "gone":
         return (
-            f"The approval request for {what} expired or was cancelled in Halfdesk, so it did "
-            "not run. Ask the person before trying again."
+            f"Halfdesk no longer has the approval request for {what}.{detail} Check what happened "
+            "with a read tool before trying again."
         )
     if outcome.status == "pending":
         reason = f" {outcome.note}" if outcome.note else ""
+        check = f", and check it later with {APPROVAL_TOOL_NAME}" if pending.approval_id else ""
         return (
-            f"Still waiting for approval in Halfdesk: {what}.{reason} The person approves or "
-            "declines it in the Halfdesk app. Don't call the tool again for the same action; "
-            "tell the person it is waiting for them"
-            + (f", and check it later with {APPROVAL_TOOL_NAME}." if pending.approval_id else ".")
+            f"Still waiting for approval in Halfdesk: {what}.{reason} The person approves or rejects it in "
+            f"the Halfdesk app. Don't call the tool again for the same thing; tell the person it waits for "
+            f"them{check}."
         )
     reason = f" {outcome.note}" if outcome.note else ""
     return (
-        f"Halfdesk asked the person to approve {what}, and they have come back to the "
-        f"conversation.{reason} Check what happened with a read tool before going on, and "
-        "don't repeat the action."
+        f"Halfdesk asked the person to approve {what}, and they came back to the conversation.{reason} "
+        "Check what happened with a read tool before going on, and don't repeat the action."
     )
 
 
 def outcome_message(original: ToolMessage, pending: PendingApproval, outcome: ApprovalOutcome) -> ToolMessage:
-    """A ``ToolMessage`` that replaces ``original`` (same id) with the outcome."""
-    artifact = original.artifact
-    if outcome.status == "approved" and outcome.structured is not None:
-        artifact = {"structured_content": outcome.structured}
+    """A ``ToolMessage`` that replaces ``original`` (same id) with the outcome.
+
+    A top-level wait is replaced by the outcome. A nested wait keeps the
+    original result (the suite change was kept) and adds the outcome under it.
+    """
+    text = outcome_text(pending, outcome)
+    if pending.nested:
+        text = f"{text_of(original.content)}\n\nThe safety part of this change: {text}"
     metadata = dict(original.response_metadata or {})
     metadata[METADATA_KEY] = {"approval_id": pending.approval_id, "status": outcome.status}
+    artifact = original.artifact
+    if outcome.status == "approved" and isinstance(outcome.result, dict) and not pending.nested:
+        artifact = {"structured_content": outcome.result}
     return ToolMessage(
-        content=outcome_text(pending, outcome),
+        content=text,
         tool_call_id=original.tool_call_id,
         name=original.name,
         id=original.id,
@@ -253,17 +320,21 @@ def outcome_message(original: ToolMessage, pending: PendingApproval, outcome: Ap
 
 __all__ = [
     "APPROVAL_TOOL_NAME",
+    "KINDS",
+    "MAX_WAIT_SECONDS",
     "METADATA_KEY",
-    "WAITING_STATUSES",
+    "NESTED_WAIT_KEY",
+    "WAITING_STATUS",
     "WAITING_TEXT",
     "ApprovalOutcome",
     "ApprovalStatus",
     "PendingApproval",
+    "kind_of",
     "normalize_status",
-    "outcome_from_status_result",
+    "outcome_from_check",
     "outcome_message",
     "outcome_text",
     "pending_approval_from",
-    "structured_content",
+    "result_payload",
     "text_of",
 ]

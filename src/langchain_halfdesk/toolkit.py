@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
+import logging
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import TracebackType
 from typing import Any
 
+from fastmcp import Client
+from fastmcp.client.elicitation import ElicitResult
 from langchain_core._api import LangChainBetaWarning
 from langchain_core.tools import BaseTool, BaseToolkit
+from mcp.types import ElicitRequestFormParams
 from pydantic import ConfigDict, PrivateAttr
 
 from .server import HALFDESK_MCP_VERSION, halfdesk_mcp_transport
@@ -18,6 +24,17 @@ with warnings.catch_warnings():
     # versions it was tested with, so the warning is noise for its users.
     warnings.simplefilter("ignore", LangChainBetaWarning)
     from langchain.mcp import MCPAdapter
+
+logger = logging.getLogger(__name__)
+
+AskPerson = Callable[[str], bool | Awaitable[bool]]
+"""Asks the person a yes/no question from Halfdesk and returns their answer."""
+
+REQUEST_TIMEOUT_SECONDS = 300
+"""Request limit for the client the toolkit builds (``approvals_check`` waits up to 100 seconds)."""
+
+CONNECT_MODE = "legacy"
+"""FastMCP connect mode: the initialize handshake, which Halfdesk's server (MCP TypeScript SDK 1.x) speaks."""
 
 
 def is_read_only(tool: BaseTool) -> bool:
@@ -39,10 +56,18 @@ class HalfdeskToolkit(BaseToolkit):
             agent = create_agent(model, tools=toolkit.get_tools())
             await agent.ainvoke({"messages": [...]})
 
-    Halfdesk keeps its own approvals: spending, deleting and changes to a
-    suite's safety settings wait for the person to approve them in the
-    Halfdesk app. Add :class:`HalfdeskApprovalMiddleware` to pause the agent
-    while that happens.
+    Halfdesk keeps its own approvals:
+
+    - Spending money, deleting, and changes to a suite's gates, keys, domains
+      or MCP servers always wait for a click in the Halfdesk app. Add
+      :class:`HalfdeskApprovalMiddleware` to pause the agent while that happens.
+    - Before an agent approves an everyday gate (``runs_decide``), allows a
+      permission prompt (``runs_answer``), keeps a suite change
+      (``suites_review``) or undoes a run (``runs_undo``), Halfdesk asks the
+      person through MCP elicitation. Pass ``ask_person`` to answer those
+      questions, for example by asking in your app's UI. Without it, the
+      toolkit says no, nothing changes, and the tool answers
+      ``"status": "not_approved"``.
 
     Args:
         version: Exact ``halfdesk-mcp`` release to start.
@@ -55,6 +80,9 @@ class HalfdeskToolkit(BaseToolkit):
         exclude: Drop the tools with these names.
         read_only: Only keep the tools the server marks read-only. Tools with
             no annotation are dropped too.
+        ask_person: Called with Halfdesk's question when it asks the person
+            to confirm; return True to approve. Sync or async. Halfdesk waits
+            about 110 seconds for the answer.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -65,6 +93,7 @@ class HalfdeskToolkit(BaseToolkit):
     include: Sequence[str] | None = None
     exclude: Sequence[str] | None = None
     read_only: bool = False
+    ask_person: AskPerson | None = None
 
     _adapter: MCPAdapter | None = PrivateAttr(default=None)
     _tools: list[BaseTool] | None = PrivateAttr(default=None)
@@ -78,6 +107,19 @@ class HalfdeskToolkit(BaseToolkit):
             target = self.target
             if target is None:
                 target = halfdesk_mcp_transport(version=self.version, env=self.env)
+            if not isinstance(target, Client):
+                # Our own client, so Halfdesk's questions reach `ask_person`.
+                # langchain.mcp's default client only answers new-style
+                # (InputRequiredResult) elicitation; Halfdesk asks the classic
+                # way, which that client answers with an error. Halfdesk's
+                # server speaks the initialize-handshake era, so connect that
+                # way directly instead of probing for a newer one.
+                target = Client(
+                    target,
+                    elicitation_handler=self._elicit,
+                    timeout=REQUEST_TIMEOUT_SECONDS,
+                    mode=CONNECT_MODE,
+                )
             self._adapter = MCPAdapter(target)
         return self._adapter
 
@@ -113,6 +155,25 @@ class HalfdeskToolkit(BaseToolkit):
     def tool_names(self) -> frozenset[str]:
         """Names of every tool the server offers (empty until loaded)."""
         return frozenset(tool.name for tool in self._all_tools or [])
+
+    async def _elicit(self, message: str, response_type: Any, params: Any, context: Any) -> ElicitResult[Any]:
+        """Answer Halfdesk's yes/no question (a form with one boolean, ``approve``)."""
+        schema = params.requested_schema if isinstance(params, ElicitRequestFormParams) else {}
+        if self.ask_person is None or set((schema.get("properties") or {}).keys()) != {"approve"}:
+            return ElicitResult(action="decline")
+        ask = self.ask_person
+        try:
+            if inspect.iscoroutinefunction(ask):
+                answer = await ask(message)
+            else:
+                # A plain function (input(), a dialog) runs off the event loop.
+                answer = await asyncio.to_thread(ask, message)
+                if inspect.isawaitable(answer):
+                    answer = await answer
+        except Exception as error:  # noqa: BLE001 - a failed question is a no
+            logger.warning("ask_person failed (%s); telling Halfdesk no.", type(error).__name__)
+            return ElicitResult(action="decline")
+        return ElicitResult(action="accept", content={"approve": answer is True})
 
     def _keep(self, tool: BaseTool) -> bool:
         if self.include is not None and tool.name not in self.include:

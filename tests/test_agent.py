@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
-from halfdesk_testkit import PAY_CALL, FakeHalfdesk, ScriptedChatModel, build_server, tool_call
+from halfdesk_testkit import PAY_CALL, PAY_ID, FakeHalfdesk, ScriptedChatModel, build_server, tool_call
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
@@ -16,11 +17,12 @@ from langchain_halfdesk.approvals import text_of
 
 USER = HumanMessage("Pay invoice 12 in my Books suite.")
 CONFIG: Any = {"configurable": {"thread_id": "t-1"}}
+PAID = {"runId": "run1", "status": "done", "outputs": {"paid": "inv-12"}}
 
 
-def pay_then_answer() -> ScriptedChatModel:
+def answer_after(*calls: dict[str, Any], final: str = "Done.") -> ScriptedChatModel:
     return ScriptedChatModel(
-        responses=[AIMessage(content="", tool_calls=[PAY_CALL]), AIMessage(content="Invoice 12 is paid.")]
+        responses=[AIMessage(content="", tool_calls=list(calls)), AIMessage(content=final)]
     )
 
 
@@ -38,90 +40,124 @@ def tool_messages(result: dict[str, Any]) -> list[ToolMessage]:
     return [m for m in result["messages"] if isinstance(m, ToolMessage)]
 
 
+def text(message: ToolMessage) -> str:
+    return text_of(message.content)
+
+
 async def test_pauses_until_approved_then_gives_the_model_the_result(
     toolkit: HalfdeskToolkit, halfdesk: FakeHalfdesk
 ) -> None:
-    model = pay_then_answer()
+    model = answer_after(PAY_CALL, final="Invoice 12 is paid.")
     agent = build(toolkit, model)
 
     result = await agent.ainvoke({"messages": [USER]}, CONFIG)
     (paused,) = result["__interrupt__"]
     assert paused.value["type"] == INTERRUPT_TYPE
-    (approval,) = paused.value["approvals"]
-    assert approval["approval_id"] == "apr-1"
-    assert approval["kind"] == "spending"
-    assert approval["tool_name"] == "run_action"
+    assert paused.value["approvals"] == [
+        {
+            "approval_id": PAY_ID,
+            "kind": "gate",
+            "what": "Pay inv-12 · Run 1",
+            "message": "Waiting for approval in Halfdesk: spending money always needs a click in Halfdesk.",
+            "tool_name": "actions_run",
+            "tool_call_id": "call_pay",
+        }
+    ]
     assert len(model.seen) == 1  # the model hasn't seen the waiting result yet
 
-    # The person hasn't decided yet: resuming checks once and pauses again.
+    # The person hasn't decided yet: resuming checks once, at once, and pauses again.
     result = await agent.ainvoke(Command(resume=True), CONFIG)
-    assert result["__interrupt__"][0].value["approvals"][0]["approval_id"] == "apr-1"
-    assert halfdesk.status_checks == 1
+    assert result["__interrupt__"][0].value["approvals"][0]["approval_id"] == PAY_ID
+    assert halfdesk.checks == [{"approvalId": PAY_ID, "waitSeconds": 0}]
 
-    halfdesk.approve("apr-1")
+    halfdesk.approve(PAY_ID, result=PAID)
     result = await agent.ainvoke(Command(resume=True), CONFIG)
     assert "__interrupt__" not in result
     assert result["messages"][-1].content == "Invoice 12 is paid."
 
     # The pay action ran once: resuming never repeats the Halfdesk call.
-    assert len(halfdesk.action_calls()) == 1
+    assert len(halfdesk.calls_to("actions_run")) == 1
 
     (outcome,) = tool_messages(result)
     assert outcome.tool_call_id == "call_pay"
-    assert "Approved in Halfdesk: 'Pay inv-12' (approval apr-1)" in str(outcome.content)
-    assert "inv-12 is paid." in str(outcome.content)
-    assert outcome.artifact == {"structured_content": {"record_id": "inv-12", "status": "paid"}}
+    assert text(outcome).startswith(f"Approved in Halfdesk: “Pay inv-12 · Run 1” (approval {PAY_ID}).")
+    assert json.dumps(PAID) in text(outcome)
+    assert outcome.artifact == {"structured_content": PAID}
 
-    # The model's second call saw the outcome, not the waiting message.
+    # The model's second call saw the outcome, not the waiting result.
     second_call = model.seen[1]
     assert "Approved in Halfdesk" in str(second_call[-1].content)
-    assert not any("Waiting for approval" in str(m.content) for m in second_call)
+    assert not any("waiting_for_approval" in str(m.content) for m in second_call)
 
 
-async def test_declined(toolkit: HalfdeskToolkit, halfdesk: FakeHalfdesk) -> None:
-    model = ScriptedChatModel(
-        responses=[AIMessage(content="", tool_calls=[PAY_CALL]), AIMessage(content="It was declined.")]
-    )
-    agent = build(toolkit, model)
+@pytest.mark.parametrize(
+    ("status", "extra", "expected"),
+    [
+        ("rejected", {"note": "Not this month."}, "Rejected in Halfdesk: “Pay inv-12 · Run 1”"),
+        ("failed", {"error": "The card was declined."}, "Approved in Halfdesk, but it failed"),
+    ],
+)
+async def test_rejected_and_failed(
+    toolkit: HalfdeskToolkit, halfdesk: FakeHalfdesk, status: str, extra: dict[str, Any], expected: str
+) -> None:
+    agent = build(toolkit, answer_after(PAY_CALL))
     await agent.ainvoke({"messages": [USER]}, CONFIG)
-    halfdesk.decline("apr-1")
+    halfdesk.settle(PAY_ID, status, **extra)
     result = await agent.ainvoke(Command(resume=True), CONFIG)
-    assert "Declined in Halfdesk" in str(tool_messages(result)[0].content)
-    assert result["messages"][-1].content == "It was declined."
+    message = text(tool_messages(result)[0])
+    assert expected in message
+    assert next(iter(extra.values())) in message
+
+
+async def test_gone(toolkit: HalfdeskToolkit, halfdesk: FakeHalfdesk) -> None:
+    agent = build(toolkit, answer_after(PAY_CALL))
+    await agent.ainvoke({"messages": [USER]}, CONFIG)
+    del halfdesk.approvals[PAY_ID]  # Halfdesk restarted and dropped it
+    result = await agent.ainvoke(Command(resume=True), CONFIG)
+    message = text(tool_messages(result)[0])
+    assert "Halfdesk no longer has the approval request" in message
+    assert "Halfdesk restarted." in message
 
 
 async def test_resume_without_waiting(toolkit: HalfdeskToolkit, halfdesk: FakeHalfdesk) -> None:
-    model = ScriptedChatModel(
-        responses=[AIMessage(content="", tool_calls=[PAY_CALL]), AIMessage(content="It is waiting for you.")]
-    )
-    agent = build(toolkit, model)
+    agent = build(toolkit, answer_after(PAY_CALL, final="It waits for you in Halfdesk."))
     await agent.ainvoke({"messages": [USER]}, CONFIG)
     result = await agent.ainvoke(Command(resume={"wait": False}), CONFIG)
-    text = str(tool_messages(result)[0].content)
-    assert "Still waiting for approval in Halfdesk" in text
-    assert "The person chose to go on without waiting." in text
-    assert halfdesk.status_checks == 0
-    assert result["messages"][-1].content == "It is waiting for you."
+    message = text(tool_messages(result)[0])
+    assert "Still waiting for approval in Halfdesk" in message
+    assert "The person chose to go on without waiting." in message
+    assert "approvals_check" in message
+    assert halfdesk.checks == []
+    assert result["messages"][-1].content == "It waits for you in Halfdesk."
 
 
-async def test_poll_mode_waits_in_process(toolkit: HalfdeskToolkit, halfdesk: FakeHalfdesk) -> None:
-    middleware = HalfdeskApprovalMiddleware(toolkit, on_wait="poll", poll_interval=1, poll_timeout=60)
+async def test_poll_mode_lets_approvals_check_wait(toolkit: HalfdeskToolkit, halfdesk: FakeHalfdesk) -> None:
+    middleware = HalfdeskApprovalMiddleware(toolkit, on_wait="poll", poll_interval=2, poll_timeout=250)
+    now = [0.0]
     sleeps: list[float] = []
 
     async def fake_sleep(seconds: float) -> None:
         sleeps.append(seconds)
-        if len(sleeps) == 2:
-            halfdesk.approve("apr-1")
+        now[0] += seconds
 
     middleware._sleep = fake_sleep
-    model = pay_then_answer()
-    agent = create_agent(model, tools=toolkit.get_tools(), middleware=[middleware])  # no checkpointer needed
+    middleware._clock = lambda: now[0]
+    original_check = middleware._check
 
-    result = await agent.ainvoke({"messages": [USER]})
-    assert sleeps == [1, 1]
-    assert halfdesk.status_checks == 3
-    assert "Approved in Halfdesk" in str(tool_messages(result)[0].content)
-    assert result["messages"][-1].content == "Invoice 12 is paid."
+    async def timed_check(pending: Any, wait_seconds: int = 0) -> Any:
+        outcome = await original_check(pending, wait_seconds)
+        now[0] += wait_seconds  # the server held the call open this long
+        if len(halfdesk.checks) == 2:
+            halfdesk.approve(PAY_ID, result=PAID)
+        return outcome
+
+    middleware._check = timed_check  # type: ignore[method-assign]
+    agent = create_agent(answer_after(PAY_CALL), tools=toolkit.get_tools(), middleware=[middleware])
+
+    result = await agent.ainvoke({"messages": [USER]})  # no checkpointer needed
+    assert [check["waitSeconds"] for check in halfdesk.checks] == [100, 100, 50]
+    assert sleeps == []  # the server did the waiting
+    assert "Approved in Halfdesk" in text(tool_messages(result)[0])
 
 
 async def test_poll_mode_gives_up_after_the_timeout(toolkit: HalfdeskToolkit, halfdesk: FakeHalfdesk) -> None:
@@ -133,95 +169,117 @@ async def test_poll_mode_gives_up_after_the_timeout(toolkit: HalfdeskToolkit, ha
 
     middleware._sleep = fake_sleep
     middleware._clock = lambda: now[0]
-    agent = create_agent(pay_then_answer(), tools=toolkit.get_tools(), middleware=[middleware])
+    agent = create_agent(answer_after(PAY_CALL), tools=toolkit.get_tools(), middleware=[middleware])
     result = await agent.ainvoke({"messages": [USER]})
-    text = str(tool_messages(result)[0].content)
-    assert "Still waiting for approval in Halfdesk" in text
-    assert "No decision within 10 seconds." in text
-    assert halfdesk.status_checks == 3  # at 0, 5 and 10 seconds
+    message = text(tool_messages(result)[0])
+    assert "Still waiting for approval in Halfdesk" in message
+    assert "No decision within 10 seconds." in message
+    # The fake answers at once, so the middleware sleeps between checks instead.
+    assert [check["waitSeconds"] for check in halfdesk.checks] == [10, 5, 0]
 
 
 async def test_return_mode_tells_the_model_without_waiting(
     toolkit: HalfdeskToolkit, halfdesk: FakeHalfdesk
 ) -> None:
-    model = pay_then_answer()
-    agent = build(toolkit, model, on_wait="return")
+    agent = build(toolkit, answer_after(PAY_CALL), on_wait="return")
     result = await agent.ainvoke({"messages": [USER]})
-    text = str(tool_messages(result)[0].content)
-    assert "Still waiting for approval in Halfdesk: 'Pay inv-12' (approval apr-1)" in text
-    assert "Don't call the tool again" in text
-    assert halfdesk.status_checks == 0
+    message = text(tool_messages(result)[0])
+    assert f"Still waiting for approval in Halfdesk: “Pay inv-12 · Run 1” (approval {PAY_ID})" in message
+    assert "Don't call the tool again" in message
+    assert halfdesk.checks == []
+
+
+async def test_kept_change_with_a_safety_wait_keeps_the_review(
+    toolkit: HalfdeskToolkit, halfdesk: FakeHalfdesk
+) -> None:
+    keep = tool_call(
+        "suites_review", {"suiteId": "k2m9x7qa", "reviewId": "rv1", "decision": "keep"}, "call_keep"
+    )
+    agent = build(toolkit, answer_after(keep))
+    result = await agent.ainvoke({"messages": [USER]}, CONFIG)
+    (approval,) = result["__interrupt__"][0].value["approvals"]
+    assert (approval["approval_id"], approval["kind"]) == ("safety:k2m9x7qa", "safety")
+
+    halfdesk.approve("safety:k2m9x7qa")
+    result = await agent.ainvoke(Command(resume=True), CONFIG)
+    message = text(tool_messages(result)[0])
+    assert message.startswith('{"status": "kept"')  # the kept change is still there for the model
+    assert "The safety part of this change: Approved in Halfdesk: “New MCP server for Books”" in message
 
 
 async def test_results_that_need_no_approval_pass_through(
     toolkit: HalfdeskToolkit, halfdesk: FakeHalfdesk
 ) -> None:
     calls = [
-        tool_call("list_records", {"suite_id": "books"}, "call_list"),
-        tool_call(
-            "run_action", {"suite_id": "books", "action": "send_reminder", "record_id": "inv-12"}, "call_rem"
-        ),
+        tool_call("records_list", {"suiteId": "k2m9x7qa", "collection": "invoices"}, "call_list"),
+        tool_call("actions_run", {"suiteId": "k2m9x7qa", "action": "send_reminder"}, "call_rem"),
     ]
-    model = ScriptedChatModel(responses=[AIMessage(content="", tool_calls=calls), AIMessage(content="Sent.")])
-    agent = build(toolkit, model)
+    agent = build(toolkit, answer_after(*calls))
     result = await agent.ainvoke({"messages": [USER]}, CONFIG)
     assert "__interrupt__" not in result
     listed, reminded = tool_messages(result)
-    assert "inv-12: Invoice 12, Acme Ltd" in str(listed.content)
-    assert text_of(reminded.content) == "Done: send_reminder on inv-12."
-    assert halfdesk.status_checks == 0
+    assert json.loads(text(listed))["rows"][0]["id"] == "inv-12"
+    assert json.loads(text(reminded)) == {"status": "done", "runId": "run1"}
+    assert halfdesk.checks == []
 
 
 async def test_one_pause_for_several_waits(toolkit: HalfdeskToolkit, halfdesk: FakeHalfdesk) -> None:
-    second = tool_call(
-        "run_action", {"suite_id": "books", "action": "pay_invoice", "record_id": "inv-13"}, "call_2"
+    delete = tool_call(
+        "records_delete", {"suiteId": "k2m9x7qa", "collection": "invoices", "id": "inv-13"}, "c2"
     )
-    model = ScriptedChatModel(
-        responses=[
-            AIMessage(content="", tool_calls=[PAY_CALL, second]),
-            AIMessage(content="One paid, one declined."),
-        ]
-    )
-    agent = build(toolkit, model)
+    agent = build(toolkit, answer_after(PAY_CALL, delete))
     result = await agent.ainvoke({"messages": [USER]}, CONFIG)
-    assert [a["approval_id"] for a in result["__interrupt__"][0].value["approvals"]] == ["apr-1", "apr-2"]
+    approvals = result["__interrupt__"][0].value["approvals"]
+    assert [(a["approval_id"], a["kind"]) for a in approvals] == [(PAY_ID, "gate"), ("ask:inv-13", "ask")]
 
-    halfdesk.approve("apr-1")
+    halfdesk.approve(PAY_ID, result=PAID)
     result = await agent.ainvoke(Command(resume=True), CONFIG)
     # Only the undecided one is still asked about.
-    assert [a["approval_id"] for a in result["__interrupt__"][0].value["approvals"]] == ["apr-2"]
+    assert [a["approval_id"] for a in result["__interrupt__"][0].value["approvals"]] == ["ask:inv-13"]
 
-    halfdesk.decline("apr-2")
+    halfdesk.settle("ask:inv-13", "rejected")
     result = await agent.ainvoke(Command(resume=True), CONFIG)
-    first, other = tool_messages(result)
-    assert "Approved in Halfdesk" in str(first.content)
-    assert "Declined in Halfdesk" in str(other.content)
-    assert len(halfdesk.action_calls()) == 2
+    first, second = tool_messages(result)
+    assert "Approved in Halfdesk" in text(first)
+    assert "Rejected in Halfdesk" in text(second)
+    assert len(halfdesk.calls_to("actions_run")) == 1
+    assert len(halfdesk.calls_to("records_delete")) == 1
 
 
-async def test_text_only_wait_without_an_id(toolkit: HalfdeskToolkit, halfdesk: FakeHalfdesk) -> None:
-    halfdesk.text_only_waits = True
-    model = pay_then_answer()
-    agent = build(toolkit, model)
+async def test_plain_text_wait_without_an_id(toolkit: HalfdeskToolkit, halfdesk: FakeHalfdesk) -> None:
+    halfdesk.plain_text_waits = True
+    delete = tool_call(
+        "records_delete", {"suiteId": "k2m9x7qa", "collection": "invoices", "id": "inv-13"}, "c1"
+    )
+    agent = build(toolkit, answer_after(delete))
     result = await agent.ainvoke({"messages": [USER]}, CONFIG)
     assert result["__interrupt__"][0].value["approvals"][0]["approval_id"] is None
     result = await agent.ainvoke(Command(resume=True), CONFIG)
-    text = str(tool_messages(result)[0].content)
-    assert "Check what happened with a read tool" in text
-    assert "didn't send an approval id" in text
-    assert halfdesk.status_checks == 0
+    message = text(tool_messages(result)[0])
+    assert "Check what happened with a read tool" in message
+    assert "didn't send an approval id" in message
+    assert halfdesk.checks == []
 
 
-async def test_failed_status_check_is_reported_not_raised(
-    toolkit: HalfdeskToolkit, halfdesk: FakeHalfdesk
-) -> None:
-    halfdesk.status_tool_fails = True
-    agent = build(toolkit, pay_then_answer())
+async def test_failed_check_is_reported_not_raised(toolkit: HalfdeskToolkit, halfdesk: FakeHalfdesk) -> None:
+    halfdesk.check_fails = True
+    agent = build(toolkit, answer_after(PAY_CALL))
     await agent.ainvoke({"messages": [USER]}, CONFIG)
     result = await agent.ainvoke(Command(resume=True), CONFIG)
-    text = str(tool_messages(result)[0].content)
-    assert "Check what happened with a read tool" in text
-    assert "Halfdesk isn't running." in text
+    message = text(tool_messages(result)[0])
+    assert "Check what happened with a read tool" in message
+    assert "Halfdesk isn't running." in message
+
+
+async def test_the_models_own_approvals_check_is_left_alone(
+    toolkit: HalfdeskToolkit, halfdesk: FakeHalfdesk
+) -> None:
+    halfdesk.approvals["gate:run9:x"] = {"status": "waiting_for_approval", "what": "Old one"}
+    check = tool_call("approvals_check", {"approvalId": "gate:run9:x"}, "c1")
+    agent = build(toolkit, answer_after(check))
+    result = await agent.ainvoke({"messages": [USER]}, CONFIG)
+    assert "__interrupt__" not in result
+    assert json.loads(text(tool_messages(result)[0]))["status"] == "waiting_for_approval"
 
 
 async def test_other_tools_results_are_left_alone(halfdesk: FakeHalfdesk) -> None:
@@ -230,30 +288,26 @@ async def test_other_tools_results_are_left_alone(halfdesk: FakeHalfdesk) -> Non
     @tool
     def other_waiting_tool() -> str:
         """Not a Halfdesk tool."""
-        return "Waiting for approval in Halfdesk."
+        return json.dumps({"status": "waiting_for_approval", "approvalId": "gate:x:y"})
 
     async with HalfdeskToolkit(target=build_server(halfdesk)) as toolkit:
-        model = ScriptedChatModel(
-            responses=[
-                AIMessage(content="", tool_calls=[tool_call("other_waiting_tool", {}, "c1")]),
-                AIMessage(content="ok"),
-            ]
-        )
         agent = create_agent(
-            model,
+            answer_after(tool_call("other_waiting_tool", {}, "c1")),
             tools=[*toolkit.get_tools(), other_waiting_tool],
             middleware=[HalfdeskApprovalMiddleware(toolkit)],
             checkpointer=InMemorySaver(),
         )
         result = await agent.ainvoke({"messages": [USER]}, CONFIG)
         assert "__interrupt__" not in result
-        assert text_of(tool_messages(result)[0].content) == "Waiting for approval in Halfdesk."
 
 
 def test_sync_runs_explain_that_halfdesk_tools_are_async() -> None:
     middleware = HalfdeskApprovalMiddleware()
     waiting = ToolMessage(
-        content="Waiting for approval in Halfdesk.", tool_call_id="c1", name="run_action", id="m1"
+        content=json.dumps({"status": "waiting_for_approval", "approvalId": PAY_ID, "what": "Pay"}),
+        tool_call_id="c1",
+        name="actions_run",
+        id="m1",
     )
     state: Any = {"messages": [USER, AIMessage(content="", tool_calls=[PAY_CALL]), waiting]}
     with pytest.raises(RuntimeError, match="ainvoke"):
@@ -261,14 +315,11 @@ def test_sync_runs_explain_that_halfdesk_tools_are_async() -> None:
 
     update = HalfdeskApprovalMiddleware(on_wait="return").before_model(state, None)  # type: ignore[arg-type]
     assert update is not None
-    assert "Still waiting for approval in Halfdesk" in str(update["messages"][0].content)
+    assert "Still waiting for approval in Halfdesk" in text(update["messages"][0])
     assert HalfdeskApprovalMiddleware().before_model({"messages": [USER]}, None) is None  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [{"on_wait": "later"}, {"poll_interval": 0}, {"poll_timeout": -1}],
-)
+@pytest.mark.parametrize("kwargs", [{"on_wait": "later"}, {"poll_interval": 0}, {"poll_timeout": -1}])
 def test_rejects_bad_options(kwargs: dict[str, Any]) -> None:
     with pytest.raises(ValueError):
         HalfdeskApprovalMiddleware(**kwargs)

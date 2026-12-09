@@ -1,7 +1,7 @@
 """Pause a LangChain agent while Halfdesk waits for the person's approval.
 
-When a Halfdesk tool answers "waiting for approval in Halfdesk", the action has
-not run: the person approves or declines it in the Halfdesk app.
+When a Halfdesk tool answers ``"status": "waiting_for_approval"``, the action
+has not run: the person approves or rejects it in the Halfdesk app.
 ``HalfdeskApprovalMiddleware`` notices that before the next model call and,
 by default, pauses the run with a LangGraph ``interrupt()``. Resume it once the
 person has decided, and the middleware checks the approval's status in
@@ -27,9 +27,10 @@ from langgraph.types import interrupt
 
 from .approvals import (
     APPROVAL_TOOL_NAME,
+    MAX_WAIT_SECONDS,
     ApprovalOutcome,
     PendingApproval,
-    outcome_from_status_result,
+    outcome_from_check,
     outcome_message,
     pending_approval_from,
 )
@@ -87,27 +88,28 @@ class HalfdeskApprovalMiddleware(AgentMiddleware):
             config = {"configurable": {"thread_id": "1"}}
             result = await agent.ainvoke({"messages": [...]}, config)
             if "__interrupt__" in result:
-                # The person approves or declines in the Halfdesk app, then:
+                # The person approves or rejects it in the Halfdesk app, then:
                 result = await agent.ainvoke(Command(resume=True), config)
 
     The interrupt payload is ``{"type": "halfdesk_approval", "approvals": [...]}``,
     one entry per waiting call (see :meth:`PendingApproval.to_payload`). On
     resume the middleware asks Halfdesk for each approval's status with the
-    read-only ``get_approval`` tool. Approvals that are still pending pause
+    read-only ``approvals_check`` tool. Approvals that are still pending pause
     the run again. Resume with ``{"wait": False}`` to go on without waiting.
 
     Args:
         toolkit: The loaded :class:`HalfdeskToolkit`. Used to find the
-            ``get_approval`` tool and to tell Halfdesk's results from other
+            ``approvals_check`` tool and to tell Halfdesk's results from other
             tools' results.
         approval_tool: The status tool to use instead of the toolkit's.
         approval_tool_name: Name of the status tool in the toolkit.
         on_wait: ``"interrupt"`` (default) pauses the run until it is resumed.
-            ``"poll"`` waits in this process, checking every ``poll_interval``
-            seconds for up to ``poll_timeout`` seconds; it needs no
-            checkpointer. ``"return"`` does not wait: it tells the model the
+            ``"poll"`` waits in this process for up to ``poll_timeout``
+            seconds, letting ``approvals_check`` hold each check open for up
+            to 100 seconds; it needs no checkpointer. ``"return"`` does not wait: it tells the model the
             action is waiting for the person and must not be repeated.
-        poll_interval: Seconds between checks in ``"poll"`` mode.
+        poll_interval: Seconds between quick checks in ``"poll"`` mode, used
+            when several approvals wait or the server answers at once.
         poll_timeout: Seconds to wait in ``"poll"`` mode before going on.
         tool_names: Only watch the results of these tools. Defaults to the
             toolkit's tools, or to every tool when there is no toolkit.
@@ -204,7 +206,7 @@ class HalfdeskApprovalMiddleware(AgentMiddleware):
                     "type": INTERRUPT_TYPE,
                     "approvals": [pending.to_payload() for pending in remaining],
                     "how_to_resume": (
-                        "Approve or decline in the Halfdesk app, then resume with "
+                        "Approve or reject it in the Halfdesk app, then resume with "
                         "Command(resume=True). Resume with {'wait': False} to go on without waiting."
                     ),
                 }
@@ -226,23 +228,29 @@ class HalfdeskApprovalMiddleware(AgentMiddleware):
         remaining = list(waits)
         deadline = self._clock() + self.poll_timeout
         while True:
-            for pending, outcome in zip(remaining, await self._check_all(remaining), strict=True):
+            started = self._clock()
+            # One approval: let approvals_check hold the call open until the
+            # person decides (up to 100 seconds a call). Several: check each at
+            # once and sleep between rounds.
+            wait = int(min(MAX_WAIT_SECONDS, max(0.0, deadline - started))) if len(remaining) == 1 else 0
+            for pending, outcome in zip(remaining, await self._check_all(remaining, wait), strict=True):
                 if outcome.status != "pending":
                     settled[pending.tool_call_id] = outcome
             remaining = [pending for pending in remaining if pending.tool_call_id not in settled]
             if not remaining or self._clock() >= deadline:
                 break
-            await self._sleep(self.poll_interval)
+            if self._clock() - started < self.poll_interval:
+                await self._sleep(self.poll_interval)
         for pending in remaining:
             settled[pending.tool_call_id] = self._still_waiting(
                 f"No decision within {self.poll_timeout:g} seconds."
             )
         return settled
 
-    async def _check_all(self, waits: list[PendingApproval]) -> list[ApprovalOutcome]:
-        return [await self._check(pending) for pending in waits]
+    async def _check_all(self, waits: list[PendingApproval], wait_seconds: int = 0) -> list[ApprovalOutcome]:
+        return [await self._check(pending, wait_seconds) for pending in waits]
 
-    async def _check(self, pending: PendingApproval) -> ApprovalOutcome:
+    async def _check(self, pending: PendingApproval, wait_seconds: int = 0) -> ApprovalOutcome:
         if not pending.approval_id:
             return ApprovalOutcome("unknown", note="Halfdesk didn't send an approval id to check.")
         tool = self._status_tool()
@@ -254,7 +262,7 @@ class HalfdeskApprovalMiddleware(AgentMiddleware):
             "type": "tool_call",
             "id": f"halfdesk-approval-{uuid.uuid4().hex[:12]}",
             "name": tool.name,
-            "args": {"approval_id": pending.approval_id},
+            "args": {"approvalId": pending.approval_id, "waitSeconds": wait_seconds},
         }
         try:
             result = await tool.ainvoke(call)
@@ -265,7 +273,7 @@ class HalfdeskApprovalMiddleware(AgentMiddleware):
             return ApprovalOutcome("unknown", note=f"Checking the approval failed ({type(error).__name__}).")
         if not isinstance(result, ToolMessage):
             return ApprovalOutcome("unknown", note="The status check returned no tool result.")
-        return outcome_from_status_result(result)
+        return outcome_from_check(result)
 
     def _status_tool(self) -> BaseTool | None:
         if self._approval_tool is not None:
