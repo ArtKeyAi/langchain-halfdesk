@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security problem
+    url: https://github.com/ArtKeyAi/langchain-halfdesk/security/advisories/new
+    about: Please report security problems privately, never in a public issue.
+  - name: Halfdesk app issues
+    url: https://github.com/ArtKeyAi/halfdesk/issues
+    about: Problems with suites, tools or approvals inside the Halfdesk app itself.
+  - name: Documentation
+    url: https://halfdesk.io/docs/integrations/langchain
+    about: The full guide to using Halfdesk from LangChain.

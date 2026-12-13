@@ -1,5 +1,10 @@
 # langchain-halfdesk
 
+[![PyPI](https://img.shields.io/pypi/v/langchain-halfdesk?color=3775a9)](https://pypi.org/project/langchain-halfdesk/)
+[![CI](https://github.com/ArtKeyAi/langchain-halfdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/ArtKeyAi/langchain-halfdesk/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)](https://www.python.org)
+
 LangChain tools and middleware for [Halfdesk](https://halfdesk.io), the free, open-source desktop app that turns AI
 workflows into AI Suites: apps with their own pages, records, actions and approvals, run by your own AI on your own
 computer.
